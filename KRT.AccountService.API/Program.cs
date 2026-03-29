@@ -1,74 +1,114 @@
-using Microsoft.EntityFrameworkCore;
-using RabbitMQ.Client;
-using KRT.AccountService.Infrastructure.Persistence;
-using KRT.AccountService.Infrastructure.Persistence.Repositories;
+using KRT.AccountService.Application.Interfaces;
+using KRT.AccountService.Application.UseCases;
 using KRT.AccountService.Infrastructure.Cache;
 using KRT.AccountService.Infrastructure.Messaging;
 using KRT.AccountService.Infrastructure.Messaging.Consumers;
-using KRT.AccountService.Application.UseCases;
-using KRT.AccountService.Application.Interfaces;
+using KRT.AccountService.Infrastructure.Persistence;
+using KRT.AccountService.Infrastructure.Persistence.Repositories;
+using Microsoft.EntityFrameworkCore;
+using RabbitMQ.Client;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Add services to the container.
+// Add logging
+builder.Logging.ClearProviders();
+builder.Logging.AddConsole();
+builder.Logging.AddDebug();
+
+// Add services to the container
 builder.Services.AddControllers();
-// Learn more about configuring Swagger/OpenAPI at https://aka.ms/aspnetcore/swashbuckle
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
-// Database
+// Database - PostgreSQL with EF Core
 builder.Services.AddDbContext<AccountDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
 
-// Redis cache (StackExchange)
+// Distributed Cache - Redis
 builder.Services.AddStackExchangeRedisCache(options =>
 {
-    options.Configuration = builder.Configuration["Redis:Configuration"];
+    var redisConfiguration = builder.Configuration["Redis:Configuration"];
+    if (string.IsNullOrEmpty(redisConfiguration))
+    {
+        throw new InvalidOperationException("Redis configuration is not set");
+    }
+    options.Configuration = redisConfiguration;
 });
 
-// RabbitMQ connection
+// RabbitMQ connection for event publishing
 builder.Services.AddSingleton<IConnection>(sp =>
 {
-    var cfg = builder.Configuration;
-    var factory = new ConnectionFactory()
+    var logger = sp.GetRequiredService<ILogger<IConnection>>();
+    try
     {
-        HostName = cfg["RabbitMq:Host"] ?? "rabbitmq",
-        UserName = cfg["RabbitMq:User"] ?? "guest",
-        Password = cfg["RabbitMq:Password"] ?? "guest"
-    };
-    if (int.TryParse(cfg["RabbitMq:Port"], out var port)) factory.Port = port;
-    return factory.CreateConnection();
+        var cfg = builder.Configuration;
+        var factory = new ConnectionFactory()
+        {
+            HostName = cfg["RabbitMq:Host"] ?? "rabbitmq",
+            UserName = cfg["RabbitMq:User"] ?? "guest",
+            Password = cfg["RabbitMq:Password"] ?? "guest",
+            DispatchConsumersAsync = true,
+            AutomaticRecoveryEnabled = true
+        };
+
+        if (int.TryParse(cfg["RabbitMq:Port"], out var port))
+        {
+            factory.Port = port;
+        }
+
+        var connection = factory.CreateConnection();
+        logger.LogInformation("RabbitMQ connection established successfully");
+        return connection;
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Failed to establish RabbitMQ connection");
+        throw;
+    }
 });
 
-// Repositories / infra
+// Infrastructure Services
 builder.Services.AddScoped<IAccountRepository, AccountRepository>();
 builder.Services.AddScoped<ICacheService, RedisCacheService>();
 builder.Services.AddScoped<IEventBus, RabbitMqEventBus>();
 
-// Application handlers
+// Application Handlers (Use Cases)
 builder.Services.AddScoped<CreateAccountHandler>();
 builder.Services.AddScoped<GetAccountByIdHandler>();
 builder.Services.AddScoped<GetAllAccountsHandler>();
 builder.Services.AddScoped<UpdateAccountHandler>();
 builder.Services.AddScoped<DeleteAccountHandler>();
 
-// Background consumers
+// Background consumers for event processing
 builder.Services.AddHostedService<FraudServiceConsumer>();
 builder.Services.AddHostedService<CardServiceConsumer>();
 
 var app = builder.Build();
 
-// Apply migrations at startup (will create DB if not exists)
+// Database migration
 using (var scope = app.Services.CreateScope())
 {
-    var db = scope.ServiceProvider.GetRequiredService<AccountDbContext>();
-    db.Database.Migrate();
+    try
+    {
+        var dbContext = scope.ServiceProvider.GetRequiredService<AccountDbContext>();
+        dbContext.Database.Migrate();
+        app.Logger.LogInformation("Database migrations completed successfully");
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogError(ex, "Database migration failed");
+        throw;
+    }
 }
 
-// Configure the HTTP request pipeline.
-app.UseSwagger();
-app.UseSwaggerUI();
+// Configure HTTP request pipeline
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI();
+}
 
+app.UseHttpsRedirection();
 app.MapControllers();
 
 app.Run();
